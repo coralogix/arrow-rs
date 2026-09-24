@@ -717,6 +717,39 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         )
     }
 
+    /// Writes values with a uniform definition level without materializing levels.
+    /// Repeated columns require explicit repetition levels and are not supported.
+    pub fn write_def_level_range_batch(
+        &mut self,
+        values: &E::Values,
+        def_level: i16,
+        num_levels: usize,
+        min: Option<&E::T>,
+        max: Option<&E::T>,
+        distinct_count: Option<u64>,
+    ) -> Result<usize> {
+        if self.descr.max_rep_level() > 0 {
+            return Err(general_err!(
+                "Cannot write a definition-level range for a repeated column"
+            ));
+        }
+        if !(0..=self.descr.max_def_level()).contains(&def_level) {
+            return Err(general_err!("Invalid definition level: {def_level}"));
+        }
+        self.write_batch_internal(
+            values,
+            None,
+            LevelDataRef::Uniform {
+                value: def_level,
+                count: num_levels,
+            },
+            LevelDataRef::Absent,
+            min,
+            max,
+            distinct_count,
+        )
+    }
+
     /// Returns the estimated total memory usage.
     ///
     /// Unlike [`Self::get_estimated_total_bytes`] this is an estimate
@@ -4512,6 +4545,28 @@ mod tests {
         let column_close_result = writer.close().unwrap();
         assert!(column_close_result.offset_index.is_none());
         assert!(column_close_result.column_index.is_none());
+    }
+
+    #[test]
+    fn test_write_def_level_range_batch() {
+        let descr = Arc::new(get_test_column_descr::<Int32Type>(1, 0));
+        let props = Arc::new(WriterProperties::builder().build());
+        let column_writer = get_column_writer(descr, props, get_test_page_writer());
+        let mut writer = get_typed_column_writer::<Int32Type>(column_writer);
+
+        assert_eq!(
+            writer
+                .write_def_level_range_batch(&[1, 2, 3], 1, 3, None, None, None)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            writer
+                .write_def_level_range_batch(&[], 0, 4, None, None, None)
+                .unwrap(),
+            0
+        );
+        assert_eq!(writer.close().unwrap().rows_written, 7);
     }
 
     #[test]
