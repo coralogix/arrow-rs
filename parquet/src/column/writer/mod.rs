@@ -736,18 +736,82 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         if !(0..=self.descr.max_def_level()).contains(&def_level) {
             return Err(general_err!("Invalid definition level: {def_level}"));
         }
-        self.write_batch_internal(
-            values,
-            None,
-            LevelDataRef::Uniform {
-                value: def_level,
-                count: num_levels,
-            },
-            LevelDataRef::Absent,
-            min,
-            max,
-            distinct_count,
-        )
+        // Variable-width values still need the shared writer's byte-budget
+        // splitting. Null runs and fixed-width values can use the direct path.
+        if def_level == self.descr.max_def_level()
+            && matches!(
+                self.descr.physical_type(),
+                Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY
+            )
+        {
+            return self.write_batch_internal(
+                values,
+                None,
+                LevelDataRef::Uniform {
+                    value: def_level,
+                    count: num_levels,
+                },
+                LevelDataRef::Absent,
+                min,
+                max,
+                distinct_count,
+            );
+        }
+
+        if let Some(min) = min {
+            update_min(&self.descr, min, &mut self.column_metrics.min_column_value);
+        }
+        if let Some(max) = max {
+            update_max(&self.descr, max, &mut self.column_metrics.max_column_value);
+        }
+        if self.encoder.num_values() == 0 {
+            self.column_metrics.column_distinct_count = distinct_count;
+        } else {
+            self.column_metrics.column_distinct_count = None;
+        }
+
+        let mut values_offset = 0;
+        let mut levels_offset = 0;
+        let batch_size = self.props.write_batch_size();
+        while levels_offset < num_levels {
+            let count = batch_size.min(num_levels - levels_offset);
+            values_offset +=
+                self.write_mini_batch_with_def_level(values, values_offset, count, def_level)?;
+            levels_offset += count;
+        }
+        Ok(values_offset)
+    }
+
+    fn write_mini_batch_with_def_level(
+        &mut self,
+        values: &E::Values,
+        values_offset: usize,
+        num_levels: usize,
+        def_level: i16,
+    ) -> Result<usize> {
+        let max_def_level = self.descr.max_def_level();
+        if max_def_level > 0 {
+            self.def_levels_encoder.put_run(def_level, num_levels);
+            if let Some(histogram) = self.page_metrics.definition_level_histogram.as_mut() {
+                histogram.increment_by(def_level, num_levels as i64);
+            }
+        }
+        let values_to_write = if def_level == max_def_level {
+            num_levels
+        } else {
+            self.page_metrics.num_page_nulls += num_levels as u64;
+            0
+        };
+        self.page_metrics.num_buffered_rows += num_levels as u32;
+        self.encoder.write(values, values_offset, values_to_write)?;
+        self.page_metrics.num_buffered_values += num_levels as u32;
+        if self.should_add_data_page() {
+            self.add_data_page()?;
+        }
+        if self.should_dict_fallback() {
+            self.dict_fallback()?;
+        }
+        Ok(values_to_write)
     }
 
     /// Returns the estimated total memory usage.
@@ -4549,10 +4613,15 @@ mod tests {
 
     #[test]
     fn test_write_def_level_range_batch() {
-        let descr = Arc::new(get_test_column_descr::<Int32Type>(1, 0));
-        let props = Arc::new(WriterProperties::builder().build());
-        let column_writer = get_column_writer(descr, props, get_test_page_writer());
-        let mut writer = get_typed_column_writer::<Int32Type>(column_writer);
+        let mut file = tempfile::tempfile().unwrap();
+        let mut write = TrackedWrite::new(&mut file);
+        let page_writer = Box::new(SerializedPageWriter::new(&mut write));
+        let mut writer = get_test_column_writer::<Int64Type>(
+            page_writer,
+            1,
+            0,
+            Arc::new(WriterProperties::builder().build()),
+        );
 
         assert_eq!(
             writer
@@ -4566,7 +4635,30 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert_eq!(writer.close().unwrap().rows_written, 7);
+        let result = writer.close().unwrap();
+        assert_eq!(result.rows_written, 7);
+        drop(write);
+        let page_reader = Box::new(
+            SerializedPageReader::new_with_properties(
+                Arc::new(file),
+                &result.metadata,
+                7,
+                None,
+                Arc::new(ReaderProperties::builder().build()),
+            )
+            .unwrap(),
+        );
+        let mut reader = get_test_column_reader::<Int64Type>(page_reader, 1, 0);
+        let mut definitions = Vec::new();
+        let mut values = Vec::new();
+        assert_eq!(
+            reader
+                .read_records(7, Some(&mut definitions), None, &mut values)
+                .unwrap(),
+            (7, 3, 7)
+        );
+        assert_eq!(values, [1, 2, 3]);
+        assert_eq!(definitions, [1, 1, 1, 0, 0, 0, 0]);
     }
 
     #[test]
